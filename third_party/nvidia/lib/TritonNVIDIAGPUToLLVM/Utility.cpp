@@ -181,6 +181,11 @@ Value createMulticastMask(Location loc, ConversionPatternRewriter &rewriter,
   Value mask = b.i32_val(encoding.pattern);
   if (encoding.fixedBits)
     mask = b.shl(mask, b.and_(ctaId, b.i32_val(encoding.fixedBits)));
+  if (triton::nvidia_gpu::hasIndependentClusterPrograms(moduleOp)) {
+    Value physical = NVVM::ClusterId::create(rewriter, loc, i32_ty);
+    Value base = b.and_(physical, b.i32_val(~(numCTAs - 1)));
+    return b.shl(mask, base);
+  }
   if (!triton::nvidia_gpu::getModuleClusterFallback(moduleOp))
     return mask;
 
@@ -215,6 +220,16 @@ Value getLeaderAddress(Location loc, ConversionPatternRewriter &rewriter,
 
   // Trick from cutlass to implement a faster `mapa` via a single and
   auto b = TritonLLVMOpBuilder(loc, rewriter);
+  auto mod =
+      rewriter.getInsertionBlock()->getParentOp()->getParentOfType<ModuleOp>();
+  if (triton::nvidia_gpu::hasIndependentClusterPrograms(mod)) {
+    Value physical = NVVM::ClusterId::create(rewriter, loc, i32_ty);
+    Value leader = b.and_(physical, b.i32_val(~barrierMask));
+    auto mapped = NVVM::MapaOp::create(
+        rewriter, loc, ptr_ty(rewriter.getContext(), 7), barrierPtr, leader);
+    Value mappedInt = b.ptrtoint(i32_ty, mapped);
+    return b.inttoptr(barrierPtr.getType(), mappedInt);
+  }
   uint32_t fullMask = ~(barrierMask << 24);
   Value barrierInt = b.ptrtoint(i32_ty, barrierPtr);
   barrierInt = b.and_(barrierInt, b.i32_val(fullMask));

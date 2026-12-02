@@ -93,6 +93,10 @@ inline bool getModuleClusterFallback(ModuleOp mod) {
   return attr && attr.getValue();
 }
 
+inline bool hasIndependentClusterPrograms(ModuleOp mod) {
+  return mod->hasAttr("ttng.preferred-cluster-size");
+}
+
 inline bool getModuleTwoCTAs(ModuleOp mod) {
   auto attr = mod->getAttrOfType<BoolAttr>(AttrTwoCTAsName);
   return attr ? attr.getValue() : false;

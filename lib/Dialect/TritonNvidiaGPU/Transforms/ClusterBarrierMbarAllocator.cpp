@@ -41,7 +41,8 @@ void runClusterBarrierMbarAllocator(ModuleOp mod) {
   triton::FuncOp kernel = *kernelIt;
 
   auto launches = kernel.getOps<gpu::WarpSpecializeOp>();
-  if (launches.empty()) {
+  bool independent = hasIndependentClusterPrograms(mod);
+  if (launches.empty() && !independent) {
     mod->removeAttr(kWSClusterBarrierCountAttrName);
     return;
   }
@@ -50,10 +51,12 @@ void runClusterBarrierMbarAllocator(ModuleOp mod) {
   int64_t shared = sharedAttr ? sharedAttr.getInt() : 0;
   int64_t base = llvm::alignTo(shared, int64_t{8});
   Builder builder(mod.getContext());
-  auto assignSlot = [&](Region &region, unsigned slot) {
+  auto assignSlot = [&](Region &region, unsigned slot, bool outsideWS = false) {
     bool used = false;
     region.walk([&](Operation *op) {
       if (!needsClusterBarrier(op))
+        return;
+      if (outsideWS && op->getParentOfType<gpu::WarpSpecializeOp>())
         return;
       int64_t offset = base + slot * kClusterBarrierMbarAllocationSize;
       op->setAttr(kClusterBarrierMbarOffsetAttrName,
@@ -71,6 +74,8 @@ void runClusterBarrierMbarAllocator(ModuleOp mod) {
 
   // The default role also calls functions outside of warp specialization.
   unsigned count = calleeNeedsSlot ? 1 : 0;
+  if (independent && assignSlot(kernel.getBody(), 0, true))
+    count = std::max(count, 1u);
   for (auto ws : launches) {
     SmallVector<Region *> roles{&ws.getDefaultRegion()};
     llvm::append_range(roles, ws.getPartitionRegions());

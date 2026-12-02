@@ -322,6 +322,7 @@ class CudaLauncher(object):
         self.launch_cooperative_grid = metadata.launch_cooperative_grid
         self.launch_pdl = metadata.launch_pdl
         self.cluster_fallback = getattr(metadata, "cluster_fallback", False)
+        self.preferred_cluster_size = getattr(metadata, "preferred_cluster_size", 0)
 
     def __call__(self, gridX, gridY, gridZ, stream, function, kernel_metadata, launch_metadata, launch_enter_hook,
                  launch_exit_hook, *args):
@@ -366,7 +367,7 @@ class CudaLauncher(object):
             kernel_args = (*args, gsan_state_ptr, launch_table, launch_index)
 
         num_warps, num_ctas, _ = kernel_metadata
-        kernel_metadata = (num_warps, num_ctas, self.shared)
+        kernel_metadata = (num_warps, num_ctas, self.shared, self.preferred_cluster_size)
         self.launch(gridX, gridY, gridZ, stream, function, self.launch_cooperative_grid, self.launch_pdl,
                     self.cluster_fallback, kernel_metadata, launch_metadata, launch_enter_hook, launch_exit_hook,
                     global_scratch, profile_scratch, self.arg_annotations, self.kernel_signature, kernel_args)

@@ -153,6 +153,8 @@ class CUDAOptions:
     fpsan_homomorphic_casts: bool = False
     # Allow a logical cluster to run as independently scheduled CTA pairs.
     cluster_fallback: bool = False
+    # Place complete num_ctas programs in a larger preferred cluster.
+    preferred_cluster_size: int = 0
 
     def __post_init__(self):
         if self.max_occupancy is not None and (type(self.max_occupancy) is not int or self.max_occupancy <= 0):
@@ -239,6 +241,17 @@ class CUDABackend(BaseBackend):
             # GSan identifies CTAs by SM and requires at most one CTA per SM.
             args["max_occupancy"] = 1
         capability = int(self._parse_arch(args["arch"]))
+
+        preferred = args.get("preferred_cluster_size", 0)
+        if type(preferred) is not int or preferred < 0 or preferred > 16 or (
+                preferred and (not is_power_of_two(preferred) or preferred < args.get("num_ctas", 1))):
+            raise ValueError("preferred_cluster_size must be zero or a power of two between num_ctas and 16")
+        if preferred:
+            if capability < 100:
+                raise ValueError("preferred_cluster_size requires NVIDIA SM100+")
+            if any(args.get(key, False) for key in ("cluster_fallback", "clc", "launch_cooperative_grid")):
+                raise ValueError(
+                    "preferred_cluster_size is incompatible with cluster_fallback, clc, or cooperative grids")
 
         if args.get("clc", False) and capability < 100:
             raise ValueError(f"clc=True requires NVIDIA SM100+ (Blackwell); current target is sm_{capability}")
@@ -431,6 +444,9 @@ class CUDABackend(BaseBackend):
 
         consan = is_enabled(options, "consan")
         mod = src
+        if options.preferred_cluster_size > options.num_ctas:
+            mod.set_attr("ttng.preferred-cluster-size",
+                         ir.builder(mod.context).get_int32_attr(options.preferred_cluster_size))
         # TritonGPU -> LLVM-IR (MLIR)
         pm = ir.pass_manager(mod.context)
         pm.enable_debug()
@@ -573,6 +589,8 @@ class CUDABackend(BaseBackend):
         ptx_version = f'{ptx_version//10}.{ptx_version%10}'
         ret = re.sub(r'\.version \d+\.\d+', f'.version {ptx_version}', ret, flags=re.MULTILINE)
         ret = re.sub(r'\.target sm_\d+', f'.target sm_{capability}', ret, flags=re.MULTILINE)
+        if opt.preferred_cluster_size:
+            ret = re.sub(r'(^\s*\.reqntid[^\n]+\n)', r'\1.explicitcluster\n', ret, count=1, flags=re.MULTILINE)
         if not knobs.compilation.dump_ir_extract_di_local_variables:
             # Remove the debug flag that prevents ptxas from optimizing the code
             # Note: if this flag is removed, the source var name and type info will be lost when ptx was compiled into cubin

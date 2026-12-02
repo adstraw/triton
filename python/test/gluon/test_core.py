@@ -61,6 +61,42 @@ from triton._C.libtriton.gluon_ir import make_cga_layout
 THREADS_PER_WARP = triton.runtime.driver.active.get_current_target().warp_size
 
 
+@pytest.mark.skipif(not is_blackwell(), reason="Requires SM100+")
+@pytest.mark.parametrize("num_ctas", [1, 2, 4])
+@pytest.mark.parametrize("preferred", [4, 8])
+@pytest.mark.parametrize("force_regular", [False, True])
+def test_preferred_cluster_size_independent_shared_memory(num_ctas, preferred, force_regular, device, monkeypatch):
+
+    @gluon.jit
+    def kernel(out, CTAS: ttgl.constexpr, REG: ttgl.constexpr, SHARED: ttgl.constexpr):
+        rows = ttgl.arange(0, 4 * CTAS, layout=ttgl.SliceLayout(1, REG))
+        cols = ttgl.arange(0, 32, layout=ttgl.SliceLayout(0, REG))
+        offsets = rows[:, None] * 32 + cols[None, :]
+        values = offsets + ttgl.program_id(0) * 128 * CTAS
+        buf = ttgl.allocate_shared_memory(ttgl.int32, [4 * CTAS, 32], SHARED)
+        for _ in range(ttgl.program_id(0) % 3 + 1):
+            buf.store(values)
+            ttgl.barrier(cluster=True)
+            values = buf.load(REG)
+            ttgl.barrier(cluster=True)
+        ttgl.store(out + offsets + ttgl.program_id(0) * 128 * CTAS, values)
+
+    out = torch.full((16 * 128 * num_ctas, ), -1, device=device, dtype=torch.int32)
+    reg = ttgl.BlockedLayout([1, 1], [1, 32], [4, 1], [1, 0],
+                             cga_layout=[[1 << i, 0] for i in range(num_ctas.bit_length() - 1)])
+    shared = ttgl.SwizzledSharedLayout(1, 1, 1, [1, 0],
+                                       cga_layout=[[0, 1 << i] for i in range(num_ctas.bit_length() - 1)])
+    compiled = kernel.warmup(out, num_ctas, reg, shared, grid=(16, ), num_ctas=num_ctas,
+                             preferred_cluster_size=preferred)
+    assert compiled.metadata.num_ctas == num_ctas
+    assert compiled.metadata.preferred_cluster_size == preferred
+    if force_regular:
+        compiled._init_handles()
+        monkeypatch.setattr(compiled.run, "preferred_cluster_size", num_ctas)
+    compiled[(16, 1, 1)](out, num_ctas, reg, shared)
+    torch.testing.assert_close(out, torch.arange(out.numel(), device=device, dtype=out.dtype))
+
+
 @pytest.mark.parametrize("elementwise", [False, True])
 def test_inline_asm_shared_amd_compilation(elementwise):
 

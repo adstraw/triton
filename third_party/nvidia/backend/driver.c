@@ -1160,8 +1160,9 @@ cleanup:
 
 static void _launch(int gridX, int gridY, int gridZ, int num_warps,
                     int num_ctas, int launch_cooperative_grid, int launch_pdl,
-                    int cluster_fallback, int shared_memory, CUstream stream,
-                    CUfunction function, void **params) {
+                    int cluster_fallback, int preferred_cluster_size,
+                    int shared_memory, CUstream stream, CUfunction function,
+                    void **params) {
   if (gridX * gridY * gridZ > 0) {
     CUlaunchAttribute launchAttr[6];
     static cuLaunchKernelEx_t cuLaunchKernelExHandle = NULL;
@@ -1208,7 +1209,7 @@ static void _launch(int gridX, int gridY, int gridZ, int num_warps,
       ++num_attrs;
     }
 
-    if (num_ctas != 1) {
+    if (num_ctas != 1 || preferred_cluster_size) {
       CUlaunchAttribute *cluster = &launchAttr[num_attrs++];
       *cluster =
           (CUlaunchAttribute){.id = CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION,
@@ -1219,6 +1220,11 @@ static void _launch(int gridX, int gridY, int gridZ, int num_warps,
         launchAttr[num_attrs++] = (CUlaunchAttribute){
             .id = CU_LAUNCH_ATTRIBUTE_PREFERRED_CLUSTER_DIMENSION,
             .value = {.preferredClusterDim = {num_ctas, 1, 1}}};
+      }
+      if (preferred_cluster_size) {
+        launchAttr[num_attrs++] = (CUlaunchAttribute){
+            .id = CU_LAUNCH_ATTRIBUTE_PREFERRED_CLUSTER_DIMENSION,
+            .value = {.preferredClusterDim = {preferred_cluster_size, 1, 1}}};
       }
 #endif
 
@@ -1233,7 +1239,7 @@ static void _launch(int gridX, int gridY, int gridZ, int num_warps,
 
     // num_ctas == 16 is non-portable. Does work for H100 and B200 tho
     config.numAttrs = num_attrs;
-    if (num_ctas == 16) {
+    if (num_ctas == 16 || preferred_cluster_size == 16) {
       CUDA_CHECK(cuFuncSetAttribute(
           function, CU_FUNC_ATTRIBUTE_NON_PORTABLE_CLUSTER_SIZE_ALLOWED, 1));
     }
@@ -1623,6 +1629,7 @@ static PyObject *launchKernel(PyObject *self, PyObject *args) {
   int launch_cooperative_grid;
   int launch_pdl;
   int cluster_fallback;
+  int preferred_cluster_size;
   int num_warps, num_ctas, shared_memory;
   PyObject *launch_metadata = NULL;
   PyObject *launch_enter_hook = NULL;
@@ -1632,16 +1639,30 @@ static PyObject *launchKernel(PyObject *self, PyObject *args) {
   PyObject *arg_annotations = NULL;
   Py_buffer signature;
   PyObject *kernel_args = NULL;
-  if (!PyArg_ParseTuple(
-          args, "iiiKKppp(iii)OOOOOOy*O", &gridX, &gridY, &gridZ, &_stream,
-          &_function, &launch_cooperative_grid, &launch_pdl, &cluster_fallback,
-          &num_warps, &num_ctas, &shared_memory, &launch_metadata,
-          &launch_enter_hook, &launch_exit_hook, &global_scratch_obj,
-          &profile_scratch_obj, &arg_annotations, &signature, &kernel_args)) {
+  if (!PyArg_ParseTuple(args, "iiiKKppp(iiii)OOOOOOy*O", &gridX, &gridY, &gridZ,
+                        &_stream, &_function, &launch_cooperative_grid,
+                        &launch_pdl, &cluster_fallback, &num_warps, &num_ctas,
+                        &shared_memory, &preferred_cluster_size,
+                        &launch_metadata, &launch_enter_hook, &launch_exit_hook,
+                        &global_scratch_obj, &profile_scratch_obj,
+                        &arg_annotations, &signature, &kernel_args)) {
     return NULL;
   }
 
   // launch entry hook.
+  if (preferred_cluster_size && (gridX * num_ctas) % preferred_cluster_size) {
+    PyErr_SetString(
+        PyExc_ValueError,
+        "gridDimX * num_ctas must be divisible by preferred_cluster_size");
+    goto cleanup;
+  }
+#if CUDA_VERSION < 12080
+  if (preferred_cluster_size) {
+    PyErr_SetString(PyExc_ValueError,
+                    "preferred_cluster_size requires CUDA 12.8+");
+    goto cleanup;
+  }
+#endif
   if (!launchHook(launch_enter_hook, launch_metadata)) {
     goto cleanup;
   }
@@ -1707,8 +1728,8 @@ static PyObject *launchKernel(PyObject *self, PyObject *args) {
 
   Py_BEGIN_ALLOW_THREADS;
   _launch(gridX, gridY, gridZ, num_warps, num_ctas, launch_cooperative_grid,
-          launch_pdl, cluster_fallback, shared_memory, (CUstream)_stream,
-          (CUfunction)_function, params);
+          launch_pdl, cluster_fallback, preferred_cluster_size, shared_memory,
+          (CUstream)_stream, (CUfunction)_function, params);
   Py_END_ALLOW_THREADS;
   if (PyErr_Occurred()) {
     goto cleanup;

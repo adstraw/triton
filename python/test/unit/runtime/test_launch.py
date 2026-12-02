@@ -39,6 +39,48 @@ def test_metadata() -> None:
     assert used_hook
 
 
+@pytest.mark.parametrize("preferred", [-1, 3, 32, True, 1.5])
+def test_preferred_cluster_size_invalid(preferred):
+    from triton.backends.compiler import GPUTarget
+    from triton.backends.nvidia.compiler import CUDABackend
+
+    with pytest.raises(ValueError, match="preferred_cluster_size"):
+        CUDABackend(GPUTarget("cuda", 100, 32)).parse_options(dict(num_ctas=2, preferred_cluster_size=preferred))
+
+
+@pytest.mark.parametrize("options", [
+    dict(num_ctas=4, preferred_cluster_size=2),
+    dict(preferred_cluster_size=8, cluster_fallback=True),
+    dict(preferred_cluster_size=8, clc=True),
+    dict(preferred_cluster_size=8, launch_cooperative_grid=True)
+])
+def test_preferred_cluster_size_incompatible(options):
+    from triton.backends.compiler import GPUTarget
+    from triton.backends.nvidia.compiler import CUDABackend
+
+    with pytest.raises(ValueError, match="preferred_cluster_size"):
+        CUDABackend(GPUTarget("cuda", 100, 32)).parse_options(options)
+
+
+@pytest.mark.parametrize("ctas,preferred,fallback", [(2, 0, False), (2, 8, False), (8, 0, True)])
+def test_preferred_cluster_size_launch_metadata(ctas, preferred, fallback, monkeypatch):
+    from types import SimpleNamespace
+    from triton.backends.nvidia.driver import CudaLauncher
+
+    calls = []
+    launcher = SimpleNamespace(num_ctas=ctas, shared=2048, global_scratch_size=0, global_scratch_align=1,
+                               profile_scratch_size=0, profile_scratch_align=1, gsan_enabled=False,
+                               gsan_profile_enabled=False, launch_cooperative_grid=False, launch_pdl=False,
+                               cluster_fallback=fallback, preferred_cluster_size=preferred, arg_annotations=(),
+                               kernel_signature=b"", launch=lambda *args: calls.append(args))
+    monkeypatch.setattr(triton.runtime.driver, "_active", SimpleNamespace())
+    metadata = object()
+    CudaLauncher.__call__(launcher, 16, 1, 1, 0, 0, (4, ctas, 0), metadata, None, None)
+    assert calls[0][7] == fallback
+    assert calls[0][8] == (4, ctas, 2048, preferred)
+    assert calls[0][9] is metadata
+
+
 @pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
 def test_cluster_fallback_opt_in(device):
     skip_if_unsupported_cluster_size(4)

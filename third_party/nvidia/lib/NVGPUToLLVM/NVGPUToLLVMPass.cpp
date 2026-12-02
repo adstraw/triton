@@ -238,6 +238,11 @@ class ClusterCTAIdOpPattern : public OpRewritePattern<ttn::ClusterCTAIdOp> {
     // of the day, we are setting reqnctapercluster so both LLVM and PTXAS
     // already know about the range of the cluster ID.
     Value res = NVVM::ClusterId::create(rewriter, op.getLoc(), i32_ty);
+    auto module = op->getParentOfType<ModuleOp>();
+    if (triton::nvidia_gpu::hasIndependentClusterPrograms(module)) {
+      auto b = TritonLLVMOpBuilder(op.getLoc(), rewriter);
+      res = b.and_(res, b.i32_val(triton::gpu::lookupNumCTAs(op) - 1));
+    }
     rewriter.replaceOp(op, res);
     return success();
   }

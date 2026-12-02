@@ -536,6 +536,10 @@ struct CLCTryCancelOpConversion
     if (targetInfo->getComputeCapability() < 100) {
       return op.emitError("CLC operations require SM100+ (Blackwell)");
     }
+    if (triton::nvidia_gpu::hasIndependentClusterPrograms(
+            op->getParentOfType<ModuleOp>()))
+      return op.emitError(
+          "CLC cannot span independent preferred-cluster programs");
 
     auto loc = op.getLoc();
 

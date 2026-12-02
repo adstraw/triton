@@ -194,6 +194,8 @@ Value TargetInfo::getPhysicalClusterCTAId(RewriterBase &rewriter,
                                           Location loc) const {
   auto mod =
       rewriter.getInsertionBlock()->getParentOp()->getParentOfType<ModuleOp>();
+  if (triton::nvidia_gpu::hasIndependentClusterPrograms(mod))
+    return NVVM::ClusterId::create(rewriter, loc, i32_ty);
   if (!triton::nvidia_gpu::getModuleClusterFallback(mod))
     return getClusterCTAId(rewriter, loc);
   return triton::nvgpu::ClusterCTAIdOp::create(rewriter, loc);
@@ -254,6 +256,13 @@ Value TargetInfo::mapDShared(RewriterBase &rewriter, Location loc, Value ptr,
 
   auto mod =
       rewriter.getInsertionBlock()->getParentOp()->getParentOfType<ModuleOp>();
+  if (triton::nvidia_gpu::hasIndependentClusterPrograms(mod)) {
+    auto b = TritonLLVMOpBuilder(loc, rewriter);
+    Value physical = NVVM::ClusterId::create(rewriter, loc, i32_ty);
+    Value base =
+        b.and_(physical, b.i32_val(~(triton::gpu::lookupNumCTAs(mod) - 1)));
+    ctaId = b.or_(base, ctaId);
+  }
   if (triton::nvidia_gpu::getModuleClusterFallback(mod)) {
     // mapa takes a physical rank. Both cluster sizes are powers of two.
     auto b = TritonLLVMOpBuilder(loc, rewriter);

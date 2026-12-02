@@ -89,7 +89,8 @@ struct FuncOpConversion : public ConvertOpToLLVMPattern<triton::FuncOp> {
     auto module = funcOp->getParentOfType<ModuleOp>();
     int numCTAs =
         module ? triton::gpu::TritonGPUDialect::getNumCTAs(module) : 1;
-    if (numCTAs > 1 && !triton::nvidia_gpu::getModuleClusterFallback(module)) {
+    if (numCTAs > 1 && !triton::nvidia_gpu::getModuleClusterFallback(module) &&
+        !triton::nvidia_gpu::hasIndependentClusterPrograms(module)) {
       // Request a specific number of CTAs per cluster in the generated PTX.
       newFuncOp->setAttr(NVVM::NVVMDialect::getClusterDimAttrName(),
                          rewriter.getDenseI32ArrayAttr(numCTAs));
