@@ -565,8 +565,7 @@ def mma_scaled_epilogue_partition(p):
             row_acc = acc_buf.reinterpret(shape=[tile_m * NCLUSTER, BLOCK_N // NCLUSTER], layout=row_layout)
             for part in gl.static_range(subtile_factor):
                 view = row_acc.slice(CHUNK * part, CHUNK)
-                acc = view.load(view.get_reg_layout(instr_variant="16x64b" if CHUNK <= 64 else "16x128b")).to(
-                    p.c_desc.dtype)
+                acc = view.load().to(p.c_desc.dtype)
                 acc = acc.reshape([NCLUSTER, 2, tile_m // 2, CHUNK]).permute((1, 2, 0, 3)).reshape(p.c_desc.block_shape)
                 smem = acc_smems.index(sub_acc_state.index)
                 tma.store_wait(subtile_stages - 1, deps=[smem])
