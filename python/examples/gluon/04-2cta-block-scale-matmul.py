@@ -708,7 +708,7 @@ def mma_scaled_warp_specialized_grid(M, N, BLOCK_M, BLOCK_N, num_ctas, scheduler
 
 def mma_scaled_warp_specialized(A, B, A_scale, B_scale, *, scheduler, GRID_MINOR_DIM, GRID_TILE_WIDTH, out_dtype,
                                 BLOCK_M, BLOCK_N, BLOCK_K, EPILOGUE_BLOCK_N, a_buffers: int, b_buffers: int,
-                                acc_buffers, num_ctas, num_warps):
+                                acc_buffers, num_ctas, num_warps, preferred_cluster_size=0):
     """Warp-specialized block-scale MMA (supports 1CTA and 2CTA)."""
     assert a_buffers > 0 and b_buffers > 0, "pipeline depths must be positive"
     assert num_ctas in (1, 2), "num_ctas must be 1 or 2"
@@ -721,7 +721,8 @@ def mma_scaled_warp_specialized(A, B, A_scale, B_scale, *, scheduler, GRID_MINOR
     grid = mma_scaled_warp_specialized_grid(M, N, BLOCK_M, BLOCK_N, num_ctas, scheduler, A.device)
     mma_scaled_warp_specialized_kernel[grid](*descs, M, N, a_buffers, b_buffers, BLOCK_M, BLOCK_N, acc_buffers,
                                              GRID_MINOR_DIM, GRID_TILE_WIDTH, ((1, 0), ) if num_ctas == 2 else (),
-                                             scheduler=scheduler, num_ctas=num_ctas, num_warps=num_warps)
+                                             scheduler=scheduler, num_ctas=num_ctas, num_warps=num_warps,
+                                             preferred_cluster_size=preferred_cluster_size)
     return descs[2].base
 
 
