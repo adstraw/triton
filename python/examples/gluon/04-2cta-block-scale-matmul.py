@@ -84,6 +84,32 @@ def is_rubin():
 
 IS_RUBIN = gl.constexpr(is_rubin())
 
+
+@gluon.constexpr_function
+def get_split_dim(cga_layout, dim):
+    return 1 << sum(b[dim] != 0 for b in cga_layout)
+
+
+def get_cga_layout(layout, op_idx):
+    """Based on get_cga_layout from 03-matmul-multicta.py.
+    Difference: B is N×K (transposed), so offsets are in dim 0 not dim 1."""
+    assert op_idx in (0, 1)
+    if not layout:
+        return layout
+    assert list(layout[0]) == [1, 0]
+    first = (1, 0)
+
+    def broadcast(b):
+        return (b[0], 0) if op_idx == 0 else (2 * b[1], 0)
+
+    return (first, *map(broadcast, layout[1:]))
+
+
+@gluon.constexpr_function
+def get_tmem_cga_layout(cga_layout_c, dim):
+    return tuple(((c[dim], 0) for c in cga_layout_c))
+
+
 # ---------------------------------------------------------------------------
 # Utilities
 # ---------------------------------------------------------------------------
@@ -147,8 +173,8 @@ def unswizzle_scales_shared_memory(smem, BLOCK_MN: gl.constexpr, BLOCK_K: gl.con
 
 
 @gluon.jit
-def async_mma_scaled_impl(a_smem, b_smem, a_scale_smem, b_scale_smem, acc_tmem, a_empty_bar, b_empty_bar, use_acc,
-                          pred):
+def async_mma_scaled_impl(a_smem, b_smem, a_scale_smem, b_scale_smem, acc_tmem, a_empty_bar, b_empty_bar, use_acc, pred,
+                          multicast: gl.constexpr = True):
     A_ELEM_PER_BYTE: gl.constexpr = 2 if a_smem.dtype == gl.uint8 else 1
     BLOCK_M: gl.constexpr = a_smem.shape[0]
     BLOCK_N: gl.constexpr = b_smem.shape[0]
@@ -162,17 +188,19 @@ def async_mma_scaled_impl(a_smem, b_smem, a_scale_smem, b_scale_smem, acc_tmem, 
     # We don't need to hoist the scales tensor memory allocations outside of the loop,
     # so we can pull them into this helper function.
     two_ctas: gl.constexpr = acc_tmem.type.layout.two_ctas
-    a_scale_cga: gl.constexpr = [[1, 0]] if two_ctas else []
+    cga: gl.constexpr = acc_tmem.type.layout.cga_layout
+    a_scale_cga: gl.constexpr = get_tmem_cga_layout(cga, 0) if two_ctas else []
+    b_scale_cga: gl.constexpr = get_tmem_cga_layout(cga, 1) if two_ctas else []
     # Rubin requires kThenMn ordering for NVFP4 A scales when BLOCK_M_PER_CTA=256.
     if IS_RUBIN:
-        BLOCK_M_PER_CTA: gl.constexpr = BLOCK_M // gl.num_ctas()
+        BLOCK_M_PER_CTA: gl.constexpr = BLOCK_M // get_split_dim(cga, 0)
         a_scale_order: gl.constexpr = "kThenMn" if VEC_SIZE == 16 and BLOCK_M_PER_CTA == 256 else "mnThenK"
         a_scale_layout: gl.constexpr = rubin_lang.TensorMemoryScalesLayout(cga_layout=a_scale_cga,
                                                                            block_rep_order=a_scale_order)
-        b_scale_layout: gl.constexpr = rubin_lang.TensorMemoryScalesLayout(cga_layout=[[0, 0]] if two_ctas else [])
+        b_scale_layout: gl.constexpr = rubin_lang.TensorMemoryScalesLayout(cga_layout=b_scale_cga)
     else:
         a_scale_layout: gl.constexpr = blackwell_lang.TensorMemoryScalesLayout(cga_layout=a_scale_cga)
-        b_scale_layout: gl.constexpr = blackwell_lang.TensorMemoryScalesLayout(cga_layout=[[0, 0]] if two_ctas else [])
+        b_scale_layout: gl.constexpr = blackwell_lang.TensorMemoryScalesLayout(cga_layout=b_scale_cga)
     a_scale_tmem = allocate_tensor_memory(a_scale.dtype, a_scale.type.shape, a_scale_layout)
     b_scale_tmem = allocate_tensor_memory(b_scale.dtype, b_scale.type.shape, b_scale_layout)
     tcgen05_copy(a_scale, a_scale_tmem)
@@ -181,7 +209,7 @@ def async_mma_scaled_impl(a_smem, b_smem, a_scale_smem, b_scale_smem, acc_tmem, 
     a_format: gl.constexpr = "e2m1" if a_smem.dtype == gl.uint8 else "e4m3"
     b_format: gl.constexpr = "e2m1" if b_smem.dtype == gl.uint8 else "e4m3"
     tcgen05_mma_scaled(a_smem, b_smem.permute((1, 0)), acc_tmem, a_scale_tmem, b_scale_tmem, a_format, b_format,
-                       use_acc=use_acc, pred=pred, multicast=True, mbarriers=[a_empty_bar, b_empty_bar])
+                       use_acc=use_acc, pred=pred, multicast=multicast, mbarriers=[a_empty_bar, b_empty_bar])
 
 
 # This helper function computes all the load indexing and issues the async loads
@@ -193,16 +221,17 @@ def async_mma_scaled_impl(a_smem, b_smem, a_scale_smem, b_scale_smem, acc_tmem, 
 # Encapsulating the load indexing logic will help keep our pipelined kernel code
 # clean, as pipelining can get messy.
 @gluon.jit
-def issue_operand_load(desc, scale_desc, bufs, scale_bufs, empty_bars, ready_bars, state, pid, k, pred=True):
+def issue_operand_load(desc, scale_desc, bufs, scale_bufs, empty_bars, ready_bars, state, pid, k, pred=True,
+                       multicast: gl.constexpr = True):
     ELEM_PER_BYTE: gl.constexpr = 2 if desc.dtype == gl.uint8 else 1
     BLOCK_K: gl.constexpr = desc.block_shape[1] * ELEM_PER_BYTE
     mbarrier.wait(empty_bars.index(state.index), state.phase, pred)
     bar = ready_bars.index(state.index)
     mbarrier.expect(bar, desc.nbytes_per_cta + scale_desc.nbytes_per_cta, pred)
     tma.async_load(desc, [pid * desc.block_shape[0], k // ELEM_PER_BYTE], bar, bufs.index(state.index), pred,
-                   multicast=True)
+                   multicast=multicast)
     tma.async_load(scale_desc, [0, pid * scale_desc.block_shape[1], (k // BLOCK_K) * scale_desc.block_shape[2], 0, 0],
-                   bar, scale_bufs.index(state.index), pred, multicast=True)
+                   bar, scale_bufs.index(state.index), pred, multicast=multicast)
     return state.next(pred)
 
 
@@ -403,6 +432,8 @@ class PartitionArgs:
     NUM_PID_M: gl.tensor
     NUM_PID_N: gl.tensor
     scheduler: gl.constexpr
+    EPILOGUE_BLOCK_N: gl.constexpr
+    INDEPENDENT_PAIRS: gl.constexpr
 
     @gluon.jit
     def get_clc_consumer(self):
@@ -451,20 +482,22 @@ def mma_scaled_load_partition(p):
         # This preserves their depth difference without another producer warp.
         for j in gl.static_range(A_LEAD):
             a_state = issue_operand_load(p.a_desc, p.a_scale_desc, p.a_bufs, p.a_scale_bufs, p.a_empty_bars,
-                                         p.a_ready_bars, a_state, scheduler.pid_m, j * BLOCK_K, j * BLOCK_K < K)
+                                         p.a_ready_bars, a_state, scheduler.pid_m, j * BLOCK_K, j * BLOCK_K < K,
+                                         multicast=not p.INDEPENDENT_PAIRS)
         for j in gl.static_range(B_LEAD):
             b_state = issue_operand_load(p.b_desc, p.b_scale_desc, p.b_bufs, p.b_scale_bufs, p.b_empty_bars,
-                                         p.b_ready_bars, b_state, scheduler.pid_n, j * BLOCK_K, j * BLOCK_K < K)
+                                         p.b_ready_bars, b_state, scheduler.pid_n, j * BLOCK_K, j * BLOCK_K < K,
+                                         multicast=not p.INDEPENDENT_PAIRS)
         for k in range(0, K, BLOCK_K):
             a_k = k + A_LEAD * BLOCK_K
             b_k = k + B_LEAD * BLOCK_K
             # Issue B and its scales before A and its scales for performance.
             b_state = issue_operand_load(p.b_desc, p.b_scale_desc, p.b_bufs, p.b_scale_bufs, p.b_empty_bars,
                                          p.b_ready_bars, b_state, scheduler.pid_n, b_k,
-                                         True if B_LEAD == 0 else b_k < K)
+                                         True if B_LEAD == 0 else b_k < K, multicast=not p.INDEPENDENT_PAIRS)
             a_state = issue_operand_load(p.a_desc, p.a_scale_desc, p.a_bufs, p.a_scale_bufs, p.a_empty_bars,
                                          p.a_ready_bars, a_state, scheduler.pid_m, a_k,
-                                         True if A_LEAD == 0 else a_k < K)
+                                         True if A_LEAD == 0 else a_k < K, multicast=not p.INDEPENDENT_PAIRS)
         scheduler = scheduler.step(i)
         i += 1
 
@@ -492,7 +525,8 @@ def mma_scaled_mma_partition(p):
             async_mma_scaled_impl(p.a_bufs.index(a_state.index), p.b_bufs.index(b_state.index),
                                   p.a_scale_bufs.index(a_state.index), p.b_scale_bufs.index(b_state.index), acc_buf,
                                   a_empty_bar=p.a_empty_bars.index(a_state.index),
-                                  b_empty_bar=p.b_empty_bars.index(b_state.index), use_acc=use_acc, pred=True)
+                                  b_empty_bar=p.b_empty_bars.index(b_state.index), use_acc=use_acc, pred=True,
+                                  multicast=not p.INDEPENDENT_PAIRS)
             a_state = a_state.next()
             b_state = b_state.next()
             use_acc = True
@@ -506,11 +540,11 @@ def mma_scaled_mma_partition(p):
 def mma_scaled_epilogue_partition(p):
     tile_m: gl.constexpr = p.c_desc.block_shape[0]
     BLOCK_N: gl.constexpr = p.b_desc.block_shape[0]
-    EPILOGUE_BLOCK_N: gl.constexpr = p.c_desc.block_shape[1]
+    EPILOGUE_BLOCK_N: gl.constexpr = p.EPILOGUE_BLOCK_N
     subtile_factor: gl.constexpr = BLOCK_N // EPILOGUE_BLOCK_N
     subtile_stages: gl.constexpr = 1 if subtile_factor == 1 else 2
     acc_state = Counter.create(0, p.acc_empty_bars.shape[0])
-    acc_smems = gl.allocate_shared_memory(p.c_desc.dtype, [subtile_stages, tile_m, EPILOGUE_BLOCK_N], p.c_desc.layout)
+    acc_smems = gl.allocate_shared_memory(p.c_desc.dtype, [subtile_stages] + p.c_desc.block_shape, p.c_desc.layout)
     sub_acc_state = Counter.create(0, subtile_stages)
     if p.scheduler == SCHEDULER_CLC:
         scheduler = p.get_clc_consumer()
@@ -522,14 +556,32 @@ def mma_scaled_epilogue_partition(p):
         mbarrier.wait(p.acc_ready_bars.index(acc_state.index), acc_state.phase)
         acc_buf = p.acc_bufs.index(acc_state.index)
 
-        for s in gl.static_range(subtile_factor):
-            acc_sub = acc_buf.slice(EPILOGUE_BLOCK_N * s, EPILOGUE_BLOCK_N)
-            acc_smem = acc_smems.index(sub_acc_state.index)
-            acc = acc_sub.load().to(p.c_desc.dtype)
-            tma.store_wait(pendings=subtile_stages - 1, deps=[acc_smem])
-            acc_smem.store(acc)
-            tma.async_store(p.c_desc, [off_m, off_n + EPILOGUE_BLOCK_N * s], acc_smem)
-            sub_acc_state = sub_acc_state.next()
+        if len(p.c_desc.block_shape) == 4:
+            NCLUSTER: gl.constexpr = gl.num_ctas() // 2
+            CHUNK: gl.constexpr = EPILOGUE_BLOCK_N // NCLUSTER
+            row_layout: gl.constexpr = TensorMemoryLayout([128, BLOCK_N // NCLUSTER], col_stride=1,
+                                                          cga_layout=((1, 0), (2, 0)) if gl.num_ctas() == 4 else
+                                                          ((1, 0), (2, 0), (4, 0)), two_ctas=True)
+            row_acc = acc_buf.reinterpret(shape=[tile_m * NCLUSTER, BLOCK_N // NCLUSTER], layout=row_layout)
+            for part in gl.static_range(subtile_factor):
+                view = row_acc.slice(CHUNK * part, CHUNK)
+                acc = view.load(view.get_reg_layout(instr_variant="16x64b" if CHUNK <= 64 else "16x128b")).to(
+                    p.c_desc.dtype)
+                acc = acc.reshape([NCLUSTER, 2, tile_m // 2, CHUNK]).permute((1, 2, 0, 3)).reshape(p.c_desc.block_shape)
+                smem = acc_smems.index(sub_acc_state.index)
+                tma.store_wait(subtile_stages - 1, deps=[smem])
+                smem.store(acc)
+                tma.async_store(p.c_desc, [off_m, off_n // (BLOCK_N // NCLUSTER), part, 0], smem)
+                sub_acc_state = sub_acc_state.next()
+        else:
+            for s in gl.static_range(subtile_factor):
+                acc_sub = acc_buf.slice(EPILOGUE_BLOCK_N * s, EPILOGUE_BLOCK_N)
+                acc_smem = acc_smems.index(sub_acc_state.index)
+                acc = acc_sub.load().to(p.c_desc.dtype)
+                tma.store_wait(pendings=subtile_stages - 1, deps=[acc_smem])
+                acc_smem.store(acc)
+                tma.async_store(p.c_desc, [off_m, off_n + EPILOGUE_BLOCK_N * s], acc_smem)
+                sub_acc_state = sub_acc_state.next()
         mbarrier.arrive(p.acc_empty_bars.index(acc_state.index), count=1)
         acc_state = acc_state.next()
         scheduler = scheduler.step(i)
@@ -585,10 +637,12 @@ def mma_scaled_warp_specialized_kernel(a_desc, b_desc, c_desc, a_scale_desc, b_s
                                        a_buffers: gl.constexpr, b_buffers: gl.constexpr, BLOCK_M: gl.constexpr,
                                        BLOCK_N: gl.constexpr, num_acc_buffers: gl.constexpr,
                                        GRID_MINOR_DIM: gl.constexpr, GRID_TILE_WIDTH: gl.constexpr,
-                                       CGA_LAYOUT: gl.constexpr, scheduler: gl.constexpr):
+                                       CGA_LAYOUT: gl.constexpr, scheduler: gl.constexpr,
+                                       INDEPENDENT_PAIRS: gl.constexpr = False):
     NUM_CTAS: gl.constexpr = gl.num_ctas()
     TWO_CTAS: gl.constexpr = NUM_CTAS > 1
-    BLOCK_M_PER_CTA: gl.constexpr = BLOCK_M // NUM_CTAS
+    BLOCK_M_PER_CTA: gl.constexpr = BLOCK_M // get_split_dim(CGA_LAYOUT, 0)
+    EPILOGUE_BLOCK_N: gl.constexpr = c_desc.block_shape[-1] * (NUM_CTAS // 2 if len(c_desc.block_shape) == 4 else 1)
     N_PARTITIONS: gl.constexpr = 4 if scheduler == SCHEDULER_CLC else 3
 
     a_bufs = gl.allocate_shared_memory(a_desc.dtype, [a_buffers] + a_desc.block_shape, a_desc.layout)
@@ -600,13 +654,14 @@ def mma_scaled_warp_specialized_kernel(a_desc, b_desc, c_desc, a_scale_desc, b_s
 
     # Rubin supports B reuse with BLOCK_M_PER_CTA=256.
     TMEM_BLOCK_M: gl.constexpr = min(BLOCK_M_PER_CTA, 128)
-    tmem_layout: gl.constexpr = TensorMemoryLayout([TMEM_BLOCK_M, BLOCK_N], col_stride=1, cga_layout=CGA_LAYOUT,
-                                                   two_ctas=TWO_CTAS)
+    tmem_layout: gl.constexpr = TensorMemoryLayout([TMEM_BLOCK_M, BLOCK_N // get_split_dim(CGA_LAYOUT, 1)],
+                                                   col_stride=1, cga_layout=CGA_LAYOUT, two_ctas=TWO_CTAS)
     acc_bufs = allocate_tensor_memory(gl.float32, [num_acc_buffers, BLOCK_M, BLOCK_N], tmem_layout)
 
     mma_barrier_count: gl.constexpr = tcgen05_mma_barrier_count(
         [a_bufs.index(0), b_bufs.index(0),
-         a_scale_bufs.index(0), b_scale_bufs.index(0)], multicast=True, two_ctas=acc_bufs.index(0).type.layout.two_ctas)
+         a_scale_bufs.index(0), b_scale_bufs.index(0)], multicast=not INDEPENDENT_PAIRS,
+        two_ctas=acc_bufs.index(0).type.layout.two_ctas)
 
     a_empty_bars = mbarrier.allocate_mbarrier(batch=a_buffers)
     a_ready_bars = mbarrier.allocate_mbarrier(batch=a_buffers, two_ctas=TWO_CTAS)
@@ -644,7 +699,7 @@ def mma_scaled_warp_specialized_kernel(a_desc, b_desc, c_desc, a_scale_desc, b_s
                       a_empty_bars, a_ready_bars, b_empty_bars, b_ready_bars, acc_bufs, acc_empty_bars, acc_ready_bars,
                       clc_result_buffers, clc_barriers, clc_planar_pid_buffers,
                       clc_planar_ready_bars, clc_consumed_bars, GRID_MINOR_DIM, GRID_TILE_WIDTH, gl.cdiv(M, BLOCK_M),
-                      gl.cdiv(N, BLOCK_N), scheduler)
+                      gl.cdiv(N, BLOCK_N), scheduler, EPILOGUE_BLOCK_N, INDEPENDENT_PAIRS)
 
     if scheduler == SCHEDULER_CLC:
         gl.warp_specialize([
@@ -666,17 +721,20 @@ def mma_scaled_warp_specialized_kernel(a_desc, b_desc, c_desc, a_scale_desc, b_s
 # ---------------------------------------------------------------------------
 
 
-def make_descriptors(A, B, A_scale, B_scale, out_dtype, BLOCK_M, BLOCK_N, BLOCK_K, EPILOGUE_BLOCK_N, num_ctas):
+def make_descriptors(A, B, A_scale, B_scale, out_dtype, BLOCK_M, BLOCK_N, BLOCK_K, EPILOGUE_BLOCK_N, num_ctas,
+                     cga_layout=None):
     """Construct TMA descriptors with their final logical block shapes."""
-    cga = ((1, 0), ) if num_ctas == 2 else None
+    cga = tuple(tuple(v) for v in cga_layout) if cga_layout else (((1, 0), ) if num_ctas > 1 else None)
+    cga_a = get_cga_layout(cga, 0) if cga else None
+    cga_b = get_cga_layout(cga, 1) if cga else None
     a_is_fp4, b_is_fp4 = A.dtype == torch.uint8, B.dtype == torch.uint8
     a_block = [BLOCK_M, BLOCK_K // (2 if a_is_fp4 else 1)]
     b_block = [BLOCK_N, BLOCK_K // (2 if b_is_fp4 else 1)]
     mixed = a_is_fp4 != b_is_fp4
     a_layout = gl.NVMMASharedLayout.get_default_for(a_block, gl.uint8 if a_is_fp4 else gl.float8e4nv,
-                                                    fp4_padded=not is_rubin() and mixed and a_is_fp4, cga_layout=cga)
+                                                    fp4_padded=not is_rubin() and mixed and a_is_fp4, cga_layout=cga_a)
     b_layout = gl.NVMMASharedLayout.get_default_for(b_block, gl.uint8 if b_is_fp4 else gl.float8e4nv,
-                                                    fp4_padded=not is_rubin() and mixed and b_is_fp4, cga_layout=cga)
+                                                    fp4_padded=not is_rubin() and mixed and b_is_fp4, cga_layout=cga_b)
     a_desc = TensorDescriptor.from_tensor(A, a_block, a_layout)
     b_desc = TensorDescriptor.from_tensor(B, b_block, b_layout)
     C = torch.empty((A.shape[0], B.shape[0]), device=A.device, dtype=out_dtype)
@@ -687,10 +745,10 @@ def make_descriptors(A, B, A_scale, B_scale, out_dtype, BLOCK_M, BLOCK_N, BLOCK_
     vec_size = 16 if A_scale.dtype == torch.float8_e4m3fn else 32
     a_scale_block = [1, BLOCK_M // 128, BLOCK_K // (vec_size * 4), 2, 256]
     b_scale_block = [1, BLOCK_N // 128, BLOCK_K // (vec_size * 4), 2, 256]
-    a_scale_layout = gl.NVMMASharedLayout(swizzle_byte_width=0, element_bitwidth=8, rank=5,
-                                          cga_layout=[[0, 1, 0, 0, 0]] if num_ctas == 2 else None)
-    b_scale_layout = gl.NVMMASharedLayout(swizzle_byte_width=0, element_bitwidth=8, rank=5,
-                                          cga_layout=[[0, 0, 0, 0, 0]] if num_ctas == 2 else None)
+    a_scale_layout = gl.NVMMASharedLayout(swizzle_byte_width=0, element_bitwidth=8, rank=5, cga_layout=tuple(
+        (0, basis[0], 0, 0, 0) for basis in cga) if cga else None)
+    b_scale_layout = gl.NVMMASharedLayout(swizzle_byte_width=0, element_bitwidth=8, rank=5, cga_layout=tuple(
+        (0, basis[1], 0, 0, 0) for basis in cga) if cga else None)
     a_scale_desc = TensorDescriptor.from_tensor(A_scale.reshape(1, A_scale.shape[0], A_scale.shape[1], 2, 256),
                                                 a_scale_block, a_scale_layout)
     b_scale_desc = TensorDescriptor.from_tensor(B_scale.reshape(1, B_scale.shape[0], B_scale.shape[1], 2, 256),
@@ -708,21 +766,65 @@ def mma_scaled_warp_specialized_grid(M, N, BLOCK_M, BLOCK_N, num_ctas, scheduler
 
 def mma_scaled_warp_specialized(A, B, A_scale, B_scale, *, scheduler, GRID_MINOR_DIM, GRID_TILE_WIDTH, out_dtype,
                                 BLOCK_M, BLOCK_N, BLOCK_K, EPILOGUE_BLOCK_N, a_buffers: int, b_buffers: int,
-                                acc_buffers, num_ctas, num_warps):
-    """Warp-specialized block-scale MMA (supports 1CTA and 2CTA)."""
+                                acc_buffers, num_ctas, num_warps, cga_layout=None, persistent_clusters=None,
+                                cluster_fallback=False, independent_pairs=False, independent_pair_axis=0):
+    """Warp-specialized block-scale MMA with explicit A/B depths and logical CTA layout."""
     assert a_buffers > 0 and b_buffers > 0, "pipeline depths must be positive"
-    assert num_ctas in (1, 2), "num_ctas must be 1 or 2"
+    assert num_ctas in (1, 2, 4, 8), "unsupported logical CTA count"
+    assert independent_pair_axis in (0, 1), "independent pair axis must be M (0) or N (1)"
+    if independent_pairs:
+        if num_ctas <= 2 or scheduler != SCHEDULER_SPS or cga_layout is not None:
+            raise ValueError("Independent pairs require a larger SPS program and an implicit layout")
+        # Coordinates remain uniform across the logical program. The layout
+        # distributes a separate tile to each two-CTA pair.
+        if independent_pair_axis == 0:
+            BLOCK_M *= num_ctas // 2
+            cga_layout = tuple((1 << bit, 0) for bit in range(num_ctas.bit_length() - 1))
+        else:
+            BLOCK_N *= num_ctas // 2
+            EPILOGUE_BLOCK_N *= num_ctas // 2
+            cga_layout = ((1, 0), ) + tuple((0, 1 << bit) for bit in range(num_ctas.bit_length() - 2))
+    if num_ctas > 2 and not independent_pairs:
+        raise ValueError("Four/eight-CTA programs require independent pairs")
+    if cluster_fallback and not independent_pairs:
+        raise ValueError("This example currently enables fallback only for independent pairs")
     assert scheduler in (SCHEDULER_CLC, SCHEDULER_SPS), "unsupported scheduler"
-    assert BLOCK_M // num_ctas in ((64, 128, 256) if is_rubin() else (64, 128)), "unsupported BLOCK_M per CTA"
+    if cga_layout is None:
+        cga_layout = ((1, 0), ) if num_ctas > 1 else ()
+    cga_layout = tuple(tuple(v) for v in cga_layout)
+    assert len(cga_layout) == num_ctas.bit_length() - 1, "CTA layout must match num_ctas"
+    split_m = 1 << sum(basis[0] != 0 for basis in cga_layout)
+    assert BLOCK_M // split_m in ((64, 128, 256) if is_rubin() else (64, 128)), "unsupported BLOCK_M per CTA"
     assert BLOCK_M >= 128, "BLOCK_M must be at least 128 for scale descriptors"
     assert BLOCK_N % EPILOGUE_BLOCK_N == 0, "EPILOGUE_BLOCK_N must divide BLOCK_N"
-    descs = make_descriptors(A, B, A_scale, B_scale, out_dtype, BLOCK_M, BLOCK_N, BLOCK_K, EPILOGUE_BLOCK_N, num_ctas)
+    if num_ctas > 2 and (not is_rubin() or scheduler != SCHEDULER_SPS):
+        raise ValueError("Wide layouts currently require Rubin SPS")
+    descs = make_descriptors(A, B, A_scale, B_scale, out_dtype, BLOCK_M, BLOCK_N, BLOCK_K, EPILOGUE_BLOCK_N, num_ctas,
+                             cga_layout)
     M, N = A.shape[0], B.shape[0]
+    output = descs[2].base
+    if num_ctas > 2 and (not independent_pairs or independent_pair_axis == 1):
+        ncluster = num_ctas // 2
+        chunk = EPILOGUE_BLOCK_N // ncluster
+        if BLOCK_M != 512 or BLOCK_N != 256 * ncluster or EPILOGUE_BLOCK_N % ncluster or chunk not in (16, 32,
+                                                                                                       64) or N % 256:
+            raise ValueError("Wide TMA output requires BM512 and complete N256 partitions with 16/32/64-element chunks")
+        block = [BLOCK_M, ncluster, 1, chunk]
+        layout = gl.NVMMASharedLayout.get_default_for(block, getattr(gl,
+                                                                     str(out_dtype).split('.')[-1]), cga_layout=tuple(
+                                                                         (v[0], v[1], 0, 0) for v in cga_layout))
+        c_desc = TensorDescriptor.from_tensor(output.view(M, N // 256, 256 // chunk, chunk), block, layout)
+        descs = (descs[0], descs[1], c_desc, descs[3], descs[4])
     grid = mma_scaled_warp_specialized_grid(M, N, BLOCK_M, BLOCK_N, num_ctas, scheduler, A.device)
+    if persistent_clusters is not None:
+        if scheduler != SCHEDULER_SPS or persistent_clusters <= 0:
+            raise ValueError("Persistent cluster override requires SPS and a positive count")
+        grid = (min(triton.cdiv(M, BLOCK_M) * triton.cdiv(N, BLOCK_N), persistent_clusters), )
     mma_scaled_warp_specialized_kernel[grid](*descs, M, N, a_buffers, b_buffers, BLOCK_M, BLOCK_N, acc_buffers,
-                                             GRID_MINOR_DIM, GRID_TILE_WIDTH, ((1, 0), ) if num_ctas == 2 else (),
-                                             scheduler=scheduler, num_ctas=num_ctas, num_warps=num_warps)
-    return descs[2].base
+                                             GRID_MINOR_DIM, GRID_TILE_WIDTH, cga_layout, scheduler=scheduler,
+                                             num_ctas=num_ctas, num_warps=num_warps, cluster_fallback=cluster_fallback,
+                                             INDEPENDENT_PAIRS=independent_pairs)
+    return output
 
 
 # ---------------------------------------------------------------------------
