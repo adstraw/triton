@@ -24,6 +24,7 @@ from triton.experimental.gluon.language.nvidia.blackwell import (
     allocate_tensor_memory,
     tensor_memory_descriptor,
     clc,
+    cluster,
     tcgen05_copy,
     tcgen05_commit,
     tcgen05_mma_barrier_count,
@@ -174,7 +175,7 @@ def unswizzle_scales_shared_memory(smem, BLOCK_MN: gl.constexpr, BLOCK_K: gl.con
 
 @gluon.jit
 def async_mma_scaled_impl(a_smem, b_smem, a_scale_smem, b_scale_smem, acc_tmem, a_empty_bar, b_empty_bar, use_acc, pred,
-                          multicast: gl.constexpr = True):
+                          multicast: gl.constexpr = True, local_b_completion: gl.constexpr = False):
     A_ELEM_PER_BYTE: gl.constexpr = 2 if a_smem.dtype == gl.uint8 else 1
     BLOCK_M: gl.constexpr = a_smem.shape[0]
     BLOCK_N: gl.constexpr = b_smem.shape[0]
@@ -208,8 +209,15 @@ def async_mma_scaled_impl(a_smem, b_smem, a_scale_smem, b_scale_smem, acc_tmem, 
 
     a_format: gl.constexpr = "e2m1" if a_smem.dtype == gl.uint8 else "e4m3"
     b_format: gl.constexpr = "e2m1" if b_smem.dtype == gl.uint8 else "e4m3"
-    tcgen05_mma_scaled(a_smem, b_smem.permute((1, 0)), acc_tmem, a_scale_tmem, b_scale_tmem, a_format, b_format,
-                       use_acc=use_acc, pred=pred, multicast=multicast, mbarriers=[a_empty_bar, b_empty_bar])
+    if local_b_completion:
+        # All pairs must finish reading A before any producer reuses its stage.
+        tcgen05_mma_scaled(a_smem, b_smem.permute((1, 0)), acc_tmem, a_scale_tmem, b_scale_tmem, a_format, b_format,
+                           use_acc=use_acc, pred=pred, multicast=multicast, mbarriers=[a_empty_bar])
+        # B is partitioned across N pairs and can be released independently.
+        tcgen05_commit(b_empty_bar, pred)
+    else:
+        tcgen05_mma_scaled(a_smem, b_smem.permute((1, 0)), acc_tmem, a_scale_tmem, b_scale_tmem, a_format, b_format,
+                           use_acc=use_acc, pred=pred, multicast=multicast, mbarriers=[a_empty_bar, b_empty_bar])
 
 
 # This helper function computes all the load indexing and issues the async loads
@@ -548,7 +556,8 @@ def mma_scaled_mma_partition(p):
                                   p.a_scale_bufs.index(a_state.index), p.b_scale_bufs.index(b_state.index), acc_buf,
                                   a_empty_bar=p.a_empty_bars.index(a_state.index),
                                   b_empty_bar=p.b_empty_bars.index(b_state.index), use_acc=use_acc, pred=True,
-                                  multicast=not p.INDEPENDENT_PAIRS)
+                                  multicast=p.INDEPENDENT_N_PAIRS or not p.INDEPENDENT_PAIRS,
+                                  local_b_completion=p.INDEPENDENT_N_PAIRS)
             a_state = a_state.next()
             b_state = b_state.next()
             use_acc = True
@@ -683,21 +692,29 @@ def mma_scaled_warp_specialized_kernel(a_desc, b_desc, c_desc, a_scale_desc, b_s
                                                    col_stride=1, cga_layout=CGA_LAYOUT, two_ctas=TWO_CTAS)
     acc_bufs = allocate_tensor_memory(gl.float32, [num_acc_buffers, BLOCK_M, BLOCK_N], tmem_layout)
 
+    INDEPENDENT_N_PAIRS: gl.constexpr = INDEPENDENT_PAIRS and get_split_dim(CGA_LAYOUT, 1) > 1
     mma_barrier_count: gl.constexpr = tcgen05_mma_barrier_count(
         [a_bufs.index(0), b_bufs.index(0),
-         a_scale_bufs.index(0), b_scale_bufs.index(0)], multicast=not INDEPENDENT_PAIRS,
-        two_ctas=acc_bufs.index(0).type.layout.two_ctas)
+         a_scale_bufs.index(0), b_scale_bufs.index(0)], multicast=INDEPENDENT_N_PAIRS or not INDEPENDENT_PAIRS,
+        two_ctas=TWO_CTAS)
+    pair_barrier_count: gl.constexpr = tcgen05_mma_barrier_count(
+        [a_bufs.index(0), b_bufs.index(0),
+         a_scale_bufs.index(0), b_scale_bufs.index(0)], multicast=INDEPENDENT_N_PAIRS or not INDEPENDENT_PAIRS,
+        two_ctas=TWO_CTAS, cluster_fallback=True)
 
     a_empty_bars = mbarrier.allocate_mbarrier(batch=a_buffers)
     a_ready_bars = mbarrier.allocate_mbarrier(batch=a_buffers, two_ctas=TWO_CTAS)
     for i in gl.static_range(a_buffers):
-        mbarrier.init(a_empty_bars.index(i), count=mma_barrier_count)
+        if INDEPENDENT_N_PAIRS and cluster.num_ctas() == 2:
+            mbarrier.init(a_empty_bars.index(i), count=pair_barrier_count)
+        else:
+            mbarrier.init(a_empty_bars.index(i), count=mma_barrier_count)
         mbarrier.init(a_ready_bars.index(i), count=1)
 
     b_empty_bars = mbarrier.allocate_mbarrier(batch=b_buffers)
     b_ready_bars = mbarrier.allocate_mbarrier(batch=b_buffers, two_ctas=TWO_CTAS)
     for i in gl.static_range(b_buffers):
-        mbarrier.init(b_empty_bars.index(i), count=mma_barrier_count)
+        mbarrier.init(b_empty_bars.index(i), count=1 if INDEPENDENT_N_PAIRS else mma_barrier_count)
         mbarrier.init(b_ready_bars.index(i), count=1)
 
     acc_empty_bars = mbarrier.allocate_mbarrier(batch=num_acc_buffers, two_ctas=TWO_CTAS)
@@ -724,8 +741,7 @@ def mma_scaled_warp_specialized_kernel(a_desc, b_desc, c_desc, a_scale_desc, b_s
                       a_empty_bars, a_ready_bars, b_empty_bars, b_ready_bars, acc_bufs, acc_empty_bars, acc_ready_bars,
                       clc_result_buffers, clc_barriers, clc_planar_pid_buffers,
                       clc_planar_ready_bars, clc_consumed_bars, GRID_MINOR_DIM, GRID_TILE_WIDTH, gl.cdiv(M, BLOCK_M),
-                      gl.cdiv(N, BLOCK_N), scheduler, EPILOGUE_BLOCK_N, INDEPENDENT_PAIRS, INDEPENDENT_PAIRS
-                      and get_split_dim(CGA_LAYOUT, 1) > 1)
+                      gl.cdiv(N, BLOCK_N), scheduler, EPILOGUE_BLOCK_N, INDEPENDENT_PAIRS, INDEPENDENT_N_PAIRS)
 
     if scheduler == SCHEDULER_CLC:
         gl.warp_specialize([
