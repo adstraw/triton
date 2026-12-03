@@ -511,7 +511,7 @@ def mma_scaled_load_partition(p):
         for j in gl.static_range(A_LEAD):
             a_state = issue_operand_load(p.a_desc, p.a_scale_desc, p.a_bufs, p.a_scale_bufs, p.a_empty_bars,
                                          p.a_ready_bars, a_state, scheduler.pid_m, j * BLOCK_K, j * BLOCK_K < K,
-                                         multicast=not p.INDEPENDENT_PAIRS)
+                                         multicast=p.INDEPENDENT_N_PAIRS or not p.INDEPENDENT_PAIRS)
         for j in gl.static_range(B_LEAD):
             b_state = issue_operand_load(p.b_desc, p.b_scale_desc, p.b_bufs, p.b_scale_bufs, p.b_empty_bars,
                                          p.b_ready_bars, b_state, scheduler.pid_n, j * BLOCK_K, j * BLOCK_K < K,
@@ -527,7 +527,8 @@ def mma_scaled_load_partition(p):
                                          or not p.INDEPENDENT_PAIRS, row_offset=b_row_offset)
             a_state = issue_operand_load(p.a_desc, p.a_scale_desc, p.a_bufs, p.a_scale_bufs, p.a_empty_bars,
                                          p.a_ready_bars, a_state, scheduler.pid_m, a_k,
-                                         True if A_LEAD == 0 else a_k < K, multicast=not p.INDEPENDENT_PAIRS)
+                                         True if A_LEAD == 0 else a_k < K, multicast=p.INDEPENDENT_N_PAIRS
+                                         or not p.INDEPENDENT_PAIRS)
         scheduler = scheduler.step(i)
         i += 1
 
