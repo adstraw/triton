@@ -1485,6 +1485,13 @@ struct AsyncTMACopyGlobalToLocalOpConversion
     auto smemTy = op.getResult().getType();
 
     int rank = op.getCoord().size();
+    Value ctaOffset;
+    if (op.getCtaOffset()) {
+      auto values = unpackTensorElements(loc, adaptor.getCtaOffset(), rewriter,
+                                         op.getCtaOffset().getType());
+      assert(values.size() == 1 && "verified one coordinate offset per CTA");
+      ctaOffset = values.front();
+    }
 
     auto ctx = op.getContext();
     auto kBlock = str_attr("block");
@@ -1574,6 +1581,8 @@ struct AsyncTMACopyGlobalToLocalOpConversion
       bool fp4Padded = nvidia_gpu::isFp4Padded(encoding);
       for (int i = 0; i < rank; i++) {
         Value coord = adaptor.getCoord()[rank - i - 1];
+        if (ctaOffset && rank - i - 1 == op.getCtaOffsetAxis())
+          coord = b.add(coord, ctaOffset);
         if (fp4Padded && i == 0) {
           coord = b.mul(coord, b.i32_val(2));
         }
@@ -1627,7 +1636,8 @@ LogicalResult
 convertTMAStoreLikeOp(Operation *op, const TypeConverter *typeConverter,
                       ConversionPatternRewriter &rewriter, Value tmaPtr,
                       ttg::MemDescType srcTy, Value src, ValueRange coords,
-                      const std::string &tmaInst, Value l2Policy = {}) {
+                      const std::string &tmaInst, Value l2Policy = {},
+                      Value ctaOffset = {}, unsigned ctaOffsetAxis = 0) {
   auto loc = op->getLoc();
   auto b = TritonLLVMOpBuilder(loc, rewriter);
   Type llvmElemTy = typeConverter->convertType(srcTy.getElementType());
@@ -1689,6 +1699,8 @@ convertTMAStoreLikeOp(Operation *op, const TypeConverter *typeConverter,
                                      {{kMsg, copyIdxVal}, {kBlock, ctaId}});
     for (int i = 0; i < rank; i++) {
       Value coord = coords[rank - i - 1];
+      if (ctaOffset && rank - i - 1 == ctaOffsetAxis)
+        coord = b.add(coord, ctaOffset);
       if (i < offsets.size())
         coord = b.add(coord, offsets[offsets.size() - i - 1].second);
       operands.push_back(ptxBuilderTMA.newOperand(coord, "r"));
@@ -1752,9 +1764,17 @@ struct AsyncTMACopyLocalToGlobalOpConversion
     if (*l2Policy)
       tmaInst << ", $" << operandIdx++;
     tmaInst << ";";
+    Value ctaOffset;
+    if (op.getCtaOffset()) {
+      auto values = unpackTensorElements(op.getLoc(), adaptor.getCtaOffset(),
+                                         rewriter, op.getCtaOffset().getType());
+      assert(values.size() == 1 && "verified one coordinate offset per CTA");
+      ctaOffset = values.front();
+    }
     return convertTMAStoreLikeOp(op, typeConverter, rewriter, adaptor.getDesc(),
                                  op.getSrc().getType(), adaptor.getSrc(),
-                                 adaptor.getCoord(), tmaInst.str(), *l2Policy);
+                                 adaptor.getCoord(), tmaInst.str(), *l2Policy,
+                                 ctaOffset, op.getCtaOffsetAxis());
   }
 };
 

@@ -1062,6 +1062,39 @@ Type AsyncBulkCopyGlobalToLocalOp::getPredicateOperandTypeLike() {
   return getPred().getType();
 }
 
+// A tile-coordinate offset is an explicit distributed tensor, never a hidden
+// CTA-varying scalar. Each CTA must own exactly one value, broadcast to all its
+// threads. Multicast peers must agree on the source coordinate.
+static LogicalResult verifyTMACtaOffset(Operation *op, Value offset, int axis,
+                                        ValueRange coords, MemDescType memory,
+                                        bool multicast) {
+  if (!offset)
+    return success();
+  auto type = cast<RankedTensorType>(offset.getType());
+  if (type.getRank() != 1 || axis < 0 || axis >= coords.size())
+    return op->emitOpError(
+        "CTA offset requires a 1D tensor and a valid coordinate axis");
+  if (!type.getEncoding() ||
+      !isa<gpu::DistributedEncodingTrait>(type.getEncoding()))
+    return op->emitOpError("CTA offset requires a distributed layout");
+  auto layout = toLinearLayout(type);
+  auto *ctx = op->getContext();
+  auto free = layout.getFreeVariableMasks();
+  for (StringRef name : {"register", "lane", "warp"}) {
+    auto dim = StringAttr::get(ctx, name);
+    if (free.lookup(dim) != layout.getInDimSize(dim) - 1)
+      return op->emitOpError("CTA offset must be uniform within each CTA");
+  }
+  auto block = StringAttr::get(ctx, "block");
+  if (layout.getInDimSize(block) != gpu::lookupNumCTAs(op))
+    return op->emitOpError(
+        "CTA offset layout must match the logical CTA count");
+  auto broadcast = toLinearLayout(memory).getFreeVariableMasks().lookup(block);
+  if (multicast && (broadcast & ~free.lookup(block)))
+    return op->emitOpError("multicast peers must have identical CTA offsets");
+  return success();
+}
+
 // -- AsyncTMACopyGlobalToLocalOp --
 LogicalResult
 AsyncTMACopyGlobalToLocalOp::canonicalize(AsyncTMACopyGlobalToLocalOp op,
@@ -1085,6 +1118,9 @@ LogicalResult AsyncTMACopyGlobalToLocalOp::verify() {
   if (failed(verifyAsyncTMACoords(*this, getCoord(), descInterface, isIm2Col)))
     return failure();
   auto resultType = getResult().getType();
+  if (failed(verifyTMACtaOffset(*this, getCtaOffset(), getCtaOffsetAxis(),
+                                getCoord(), resultType, getMulticast())))
+    return failure();
   if (failed(verifyDescriptorLoadStoreOp(*this, descType, resultType)))
     return failure();
   if (failed(verifyAsyncTMALoadOp(*this, descInterface, getBarrier(),
@@ -1117,6 +1153,9 @@ LogicalResult AsyncTMACopyLocalToGlobalOp::verify() {
                                   /*isIm2Col=*/false)))
     return failure();
   MemDescType srcType = getSrc().getType();
+  if (failed(verifyTMACtaOffset(*this, getCtaOffset(), getCtaOffsetAxis(),
+                                getCoord(), srcType, false)))
+    return failure();
   if (failed(verifyDescriptorLoadStoreOp(*this, getDesc().getType(), srcType)))
     return failure();
   return verifyAsyncTMAStoreOp(*this, getDesc(), srcType);

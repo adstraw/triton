@@ -1203,27 +1203,33 @@ void init_gluon_ir(py::module_ &m) {
           "create_async_tma_copy_global_to_local",
           [](GluonOpBuilder &self, Value descPtr, std::vector<Value> &coord,
              Value barrier, Value result, Value pred, bool multicast,
-             std::optional<std::vector<Value>> offsets, Attribute cachePolicy) {
+             std::optional<std::vector<Value>> offsets, Attribute cachePolicy,
+             std::optional<Value> ctaOffset, int32_t ctaOffsetAxis) {
             multicast &=
                 ttng::hasCGABroadcast(cast<ttg::MemDescType>(result.getType()));
             ValueRange offsetsRange =
                 offsets.has_value() ? ValueRange(*offsets) : ValueRange{};
             self.create<ttng::AsyncTMACopyGlobalToLocalOp>(
-                descPtr, coord, offsetsRange, barrier, result, pred, multicast,
+                descPtr, coord, offsetsRange, barrier, result, pred,
+                ctaOffset.value_or(Value{}), ctaOffsetAxis, multicast,
                 cachePolicy, false);
           },
           py::arg("descPtr"), py::arg("coord"), py::arg("barrier"),
           py::arg("result"), py::arg("pred"), py::arg("multicast"),
-          py::arg("offsets").none(), py::arg("cachePolicy") = Attribute())
+          py::arg("offsets").none(), py::arg("cachePolicy") = Attribute(),
+          py::arg("ctaOffset") = py::none(), py::arg("ctaOffsetAxis") = 0)
       .def(
           "create_async_tma_copy_local_to_global",
           [](GluonOpBuilder &self, Value descPtr, std::vector<Value> &coord,
-             Value src, Attribute cachePolicy) {
-            self.create<ttng::AsyncTMACopyLocalToGlobalOp>(descPtr, coord, src,
-                                                           cachePolicy);
+             Value src, Attribute cachePolicy, std::optional<Value> ctaOffset,
+             int32_t ctaOffsetAxis) {
+            self.create<ttng::AsyncTMACopyLocalToGlobalOp>(
+                descPtr, coord, src, ctaOffset.value_or(Value{}), ctaOffsetAxis,
+                cachePolicy);
           },
           py::arg("descPtr"), py::arg("coord"), py::arg("src"),
-          py::arg("cachePolicy") = Attribute())
+          py::arg("cachePolicy") = Attribute(),
+          py::arg("ctaOffset") = py::none(), py::arg("ctaOffsetAxis") = 0)
       .def("create_async_tma_reduce",
            [](GluonOpBuilder &self, triton::DescriptorReduceKind kind,
               Value descPtr, std::vector<Value> &coord, Value src) {

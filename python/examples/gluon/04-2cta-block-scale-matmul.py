@@ -222,16 +222,20 @@ def async_mma_scaled_impl(a_smem, b_smem, a_scale_smem, b_scale_smem, acc_tmem, 
 # clean, as pipelining can get messy.
 @gluon.jit
 def issue_operand_load(desc, scale_desc, bufs, scale_bufs, empty_bars, ready_bars, state, pid, k, pred=True,
-                       multicast: gl.constexpr = True):
+                       multicast: gl.constexpr = True, row_offset=None):
     ELEM_PER_BYTE: gl.constexpr = 2 if desc.dtype == gl.uint8 else 1
     BLOCK_K: gl.constexpr = desc.block_shape[1] * ELEM_PER_BYTE
     mbarrier.wait(empty_bars.index(state.index), state.phase, pred)
     bar = ready_bars.index(state.index)
     mbarrier.expect(bar, desc.nbytes_per_cta + scale_desc.nbytes_per_cta, pred)
     tma.async_load(desc, [pid * desc.block_shape[0], k // ELEM_PER_BYTE], bar, bufs.index(state.index), pred,
-                   multicast=multicast)
-    tma.async_load(scale_desc, [0, pid * scale_desc.block_shape[1], (k // BLOCK_K) * scale_desc.block_shape[2], 0, 0],
-                   bar, scale_bufs.index(state.index), pred, multicast=multicast)
+                   multicast=multicast, cta_offset=row_offset)
+    scale_offset = None
+    if row_offset is not None:
+        scale_offset = row_offset // 128
+    tma.async_load(scale_desc,
+                   [0, pid * scale_desc.block_shape[1], (k // BLOCK_K) * scale_desc.block_shape[2], 0, 0], bar,
+                   scale_bufs.index(state.index), pred, multicast=multicast, cta_offset=scale_offset, cta_offset_axis=1)
     return state.next(pred)
 
 
@@ -434,6 +438,7 @@ class PartitionArgs:
     scheduler: gl.constexpr
     EPILOGUE_BLOCK_N: gl.constexpr
     INDEPENDENT_PAIRS: gl.constexpr
+    INDEPENDENT_N_PAIRS: gl.constexpr
 
     @gluon.jit
     def get_clc_consumer(self):
@@ -464,6 +469,18 @@ class PartitionArgs:
 
 
 @gluon.jit
+def independent_pair_tile_delta(scheduler):
+    # Tensor variation is explicit in a CTA-distributed layout. The scalar
+    # snake direction remains uniform over the complete logical program.
+    PAIRS: gl.constexpr = gl.num_ctas() // 2
+    CGA: gl.constexpr = ((0, ), (1, ), (2, )) if gl.num_ctas() == 8 else ((0, ), (1, ))
+    layout: gl.constexpr = gl.BlockedLayout([1], [32], [gl.num_warps()], [0], cga_layout=CGA)
+    pair = gl.arange(0, PAIRS, layout=layout)
+    backward = ((scheduler.pid_m // scheduler.GRID_TILE_WIDTH) & 1) != 0
+    return gl.where(backward, PAIRS - 1 - 2 * pair, 0)
+
+
+@gluon.jit
 def mma_scaled_load_partition(p):
     A_ELEM_PER_BYTE: gl.constexpr = 2 if p.a_desc.dtype == gl.uint8 else 1
     BLOCK_K: gl.constexpr = p.a_desc.block_shape[1] * A_ELEM_PER_BYTE
@@ -478,6 +495,9 @@ def mma_scaled_load_partition(p):
         scheduler = p.get_sps_scheduler()
     i = 0
     while scheduler.has_work:
+        b_row_offset = None
+        if p.INDEPENDENT_N_PAIRS and p.MINOR_DIM == 0:
+            b_row_offset = independent_pair_tile_delta(scheduler) * (p.b_desc.block_shape[0] // (gl.num_ctas() // 2))
         # Fill the deeper ring's extra slots before advancing both rings.
         # This preserves their depth difference without another producer warp.
         for j in gl.static_range(A_LEAD):
@@ -487,14 +507,16 @@ def mma_scaled_load_partition(p):
         for j in gl.static_range(B_LEAD):
             b_state = issue_operand_load(p.b_desc, p.b_scale_desc, p.b_bufs, p.b_scale_bufs, p.b_empty_bars,
                                          p.b_ready_bars, b_state, scheduler.pid_n, j * BLOCK_K, j * BLOCK_K < K,
-                                         multicast=not p.INDEPENDENT_PAIRS)
+                                         multicast=p.INDEPENDENT_N_PAIRS or not p.INDEPENDENT_PAIRS,
+                                         row_offset=b_row_offset)
         for k in range(0, K, BLOCK_K):
             a_k = k + A_LEAD * BLOCK_K
             b_k = k + B_LEAD * BLOCK_K
             # Issue B and its scales before A and its scales for performance.
             b_state = issue_operand_load(p.b_desc, p.b_scale_desc, p.b_bufs, p.b_scale_bufs, p.b_empty_bars,
                                          p.b_ready_bars, b_state, scheduler.pid_n, b_k,
-                                         True if B_LEAD == 0 else b_k < K, multicast=not p.INDEPENDENT_PAIRS)
+                                         True if B_LEAD == 0 else b_k < K, multicast=p.INDEPENDENT_N_PAIRS
+                                         or not p.INDEPENDENT_PAIRS, row_offset=b_row_offset)
             a_state = issue_operand_load(p.a_desc, p.a_scale_desc, p.a_bufs, p.a_scale_bufs, p.a_empty_bars,
                                          p.a_ready_bars, a_state, scheduler.pid_m, a_k,
                                          True if A_LEAD == 0 else a_k < K, multicast=not p.INDEPENDENT_PAIRS)
@@ -570,7 +592,11 @@ def mma_scaled_epilogue_partition(p):
                 smem = acc_smems.index(sub_acc_state.index)
                 tma.store_wait(subtile_stages - 1, deps=[smem])
                 smem.store(acc)
-                tma.async_store(p.c_desc, [off_m, off_n // (BLOCK_N // NCLUSTER), part, 0], smem)
+                pair_offset = None
+                if p.INDEPENDENT_N_PAIRS and p.MINOR_DIM == 0:
+                    pair_offset = independent_pair_tile_delta(scheduler)
+                tma.async_store(p.c_desc, [off_m, off_n // (BLOCK_N // NCLUSTER), part, 0], smem,
+                                cta_offset=pair_offset, cta_offset_axis=1)
                 sub_acc_state = sub_acc_state.next()
         else:
             for s in gl.static_range(subtile_factor):
@@ -698,7 +724,8 @@ def mma_scaled_warp_specialized_kernel(a_desc, b_desc, c_desc, a_scale_desc, b_s
                       a_empty_bars, a_ready_bars, b_empty_bars, b_ready_bars, acc_bufs, acc_empty_bars, acc_ready_bars,
                       clc_result_buffers, clc_barriers, clc_planar_pid_buffers,
                       clc_planar_ready_bars, clc_consumed_bars, GRID_MINOR_DIM, GRID_TILE_WIDTH, gl.cdiv(M, BLOCK_M),
-                      gl.cdiv(N, BLOCK_N), scheduler, EPILOGUE_BLOCK_N, INDEPENDENT_PAIRS)
+                      gl.cdiv(N, BLOCK_N), scheduler, EPILOGUE_BLOCK_N, INDEPENDENT_PAIRS, INDEPENDENT_PAIRS
+                      and get_split_dim(CGA_LAYOUT, 1) > 1)
 
     if scheduler == SCHEDULER_CLC:
         gl.warp_specialize([
@@ -780,6 +807,13 @@ def mma_scaled_warp_specialized(A, B, A_scale, B_scale, *, scheduler, GRID_MINOR
             BLOCK_M *= num_ctas // 2
             cga_layout = tuple((1 << bit, 0) for bit in range(num_ctas.bit_length() - 1))
         else:
+            # Express the traversal width in the same per-2CTA tile units as
+            # the unmodified 2CTA kernel. A wide N tile contains several pairs.
+            if GRID_MINOR_DIM == 1:
+                pairs = num_ctas // 2
+                if GRID_TILE_WIDTH < pairs or GRID_TILE_WIDTH % pairs:
+                    raise ValueError("N traversal width must align to the independent pair count")
+                GRID_TILE_WIDTH //= pairs
             BLOCK_N *= num_ctas // 2
             EPILOGUE_BLOCK_N *= num_ctas // 2
             cga_layout = ((1, 0), ) + tuple((0, 1 << bit) for bit in range(num_ctas.bit_length() - 2))

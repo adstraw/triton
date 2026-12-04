@@ -667,12 +667,21 @@ def TTNG_AsyncTMACopyGlobalToLocalOp : TTNG_Op<"async_tma_copy_global_to_local",
     Arg<TTG_MemDescType, "", BarrierSharedWrite>:$barrier,
     Arg<TTG_MemDescType, "", AsyncSharedWrite>:$result,
     I1:$pred,
+    Optional<I32Tensor>:$ctaOffset,
+    DefaultValuedAttr<I32Attr, "0">:$ctaOffsetAxis,
     UnitAttr:$multicast,
     OptionalAttr<AnyAttr>:$cachePolicy,
     DefaultValuedAttr<BoolAttr, "false">:$isVolatile
   );
 
   let builders = [
+    // Preserve scalar-coordinate builders used by existing frontends/passes.
+    OpBuilder<(ins "Value":$desc, "ValueRange":$coord, "ValueRange":$offsets,
+                  "Value":$barrier, "Value":$result, "Value":$pred,
+                  "bool":$multicast, "Attribute":$cachePolicy, "bool":$isVolatile), [{
+      build($_builder, $_state, desc, coord, offsets, barrier, result, pred,
+            Value{}, 0, multicast, cachePolicy, isVolatile);
+    }]>,
     // Builder for TILED mode (no offsets required, attributes default to standard values)
     OpBuilder<(ins "Value":$desc, "ValueRange":$coord, "Value":$barrier,
                    "Value":$result, "Value":$pred,
@@ -689,13 +698,14 @@ def TTNG_AsyncTMACopyGlobalToLocalOp : TTNG_Op<"async_tma_copy_global_to_local",
 
   let assemblyFormat = [{
     $desc `[` $coord `]` (`offsets` `=` `[` $offsets^ `]`)? $result `,` $barrier `,` $pred
+    (`cta_offset` $ctaOffset^ `axis` $ctaOffsetAxis `:` type($ctaOffset))?
     attr-dict `:` qualified(type($desc)) `,` qualified(type($barrier)) `->` qualified(type($result))
   }];
 
 }
 
 def TTNG_AsyncTMACopyLocalToGlobalOp : TTNG_Op<"async_tma_copy_local_to_global", [
-    TMAStoreLikeOpInterface]> {
+    AttrSizedOperandSegments, TMAStoreLikeOpInterface]> {
   let summary = "copy data based on descriptor from local memory to global memory asynchronously";
 
   let description = [{
@@ -714,10 +724,15 @@ def TTNG_AsyncTMACopyLocalToGlobalOp : TTNG_Op<"async_tma_copy_local_to_global",
     Arg<TT_TensorDescType, "", [MemRead<GlobalMemory>, MemWrite<GlobalMemory>]>:$desc,
     Variadic<I32>:$coord,
     Arg<TTG_MemDescType, "", AsyncSharedRead>:$src,
+    Optional<I32Tensor>:$ctaOffset,
+    DefaultValuedAttr<I32Attr, "0">:$ctaOffsetAxis,
     OptionalAttr<AnyAttr>:$cachePolicy
   );
 
   let builders = [
+    OpBuilder<(ins "Value":$desc, "ValueRange":$coord, "Value":$src, "Attribute":$cachePolicy), [{
+      build($_builder, $_state, desc, coord, src, Value{}, 0, cachePolicy);
+    }]>,
     OpBuilder<(ins "Value":$desc, "ValueRange":$coord, "Value":$src), [{
       build($_builder, $_state, desc, coord, src, Attribute{});
     }]>
@@ -725,6 +740,7 @@ def TTNG_AsyncTMACopyLocalToGlobalOp : TTNG_Op<"async_tma_copy_local_to_global",
 
   let assemblyFormat = [{
     $desc `[` $coord `]` $src
+    (`cta_offset` $ctaOffset^ `axis` $ctaOffsetAxis `:` type($ctaOffset))?
     attr-dict `:` qualified(type($desc)) `,` qualified(type($src))
   }];
   let hasVerifier = 1;

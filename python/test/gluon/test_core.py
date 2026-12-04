@@ -61,6 +61,94 @@ from triton._C.libtriton.gluon_ir import make_cga_layout
 THREADS_PER_WARP = triton.runtime.driver.active.get_current_target().warp_size
 
 
+@pytest.fixture(scope="module")
+def ex04_multicast_example():
+    import importlib.util
+    from pathlib import Path
+    import sys
+
+    path = Path(__file__).resolve().parents[3] / "python/examples/gluon/04-2cta-block-scale-matmul.py"
+    spec = importlib.util.spec_from_file_location("ex04_multicast_comparison", path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.skipif(not is_rubin(), reason="Requires Rubin independent-pair ex04")
+@pytest.mark.parametrize("fmt", ["mxfp8", "nvfp4"])
+@pytest.mark.parametrize("M,N", [(500, 1536), (1536, 4096)])
+@pytest.mark.parametrize("a_buffers,b_buffers", [(1, 3), (3, 1), (3, 5)])
+@pytest.mark.parametrize("placement", ["preferred", "required", "fallback2"])
+@pytest.mark.parametrize("num_ctas", [4, 8])
+def test_ex04_independent_pair_buffer_lifetime(ex04_multicast_example, fmt, M, N, a_buffers, b_buffers, placement,
+                                               num_ctas):
+    """Shared stages survive unequal pipelines, repeated launches and physical 2CTA fallback."""
+    skip_if_unsupported_cluster_size(num_ctas)
+    ex = ex04_multicast_example
+    torch.manual_seed(19203)
+    K = 1280
+    A, sa, ar = ex.random_quantized_tensor(M, K, fmt)
+    B, sb, br = ex.random_quantized_tensor(N, K, fmt)
+    allow_tf32 = torch.backends.cuda.matmul.allow_tf32
+    try:
+        torch.backends.cuda.matmul.allow_tf32 = False
+        expected = ar @ br.T
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = allow_tf32
+    sa, sb = ex.swizzle_scales_packed_block(sa), ex.swizzle_scales_packed_block(sb)
+    calls = []
+
+    class Recorder:
+
+        def __getitem__(self, grid):
+
+            def record(*args, **kwargs):
+                calls.append((grid, args, kwargs))
+
+            return record
+
+    kernel = ex.mma_scaled_warp_specialized_kernel
+    ex.mma_scaled_warp_specialized_kernel = Recorder()
+    try:
+        output = ex.mma_scaled_warp_specialized(A, B, sa, sb, scheduler=ex.SCHEDULER_SPS, GRID_MINOR_DIM=1,
+                                                GRID_TILE_WIDTH=16, out_dtype=torch.float16, BLOCK_M=512, BLOCK_N=256,
+                                                BLOCK_K=256 if fmt == "nvfp4" else 128, EPILOGUE_BLOCK_N=32,
+                                                a_buffers=a_buffers, b_buffers=b_buffers, acc_buffers=1,
+                                                num_ctas=num_ctas, num_warps=4, cluster_fallback=True,
+                                                independent_pairs=True, independent_pair_axis=1)
+    finally:
+        ex.mma_scaled_warp_specialized_kernel = kernel
+    assert len(calls) == 1
+    grid, args, options = calls[0]
+    bound = kernel.signature.bind(*args, **{k: v for k, v in options.items() if k in kernel.arg_names})
+    bound.apply_defaults()
+    compiled = kernel.warmup(*args, grid=grid, **options)
+    compiled._init_handles()
+    saved = compiled.packed_metadata
+    saved_fallback = compiled.run.cluster_fallback
+    if placement == "fallback2":
+        warps, _, shared = saved
+        compiled.packed_metadata = (warps, 2, shared)
+        grid = (grid[0] * (num_ctas // 2), )
+    elif placement == "required":
+        compiled.run.cluster_fallback = False
+    try:
+        for zero in (False, True):
+            if zero:
+                for tensor in (A, B, sa, sb):
+                    tensor.view(torch.uint8).zero_()
+                expected.zero_()
+            for _ in range(3):
+                output.fill_(float("nan"))
+                compiled[(grid[0], 1, 1)](*bound.arguments.values())
+                torch.cuda.synchronize()
+                torch.testing.assert_close(output.float(), expected, atol=2e-3, rtol=1e-3)
+    finally:
+        compiled.packed_metadata = saved
+        compiled.run.cluster_fallback = saved_fallback
+
+
 @pytest.mark.parametrize("elementwise", [False, True])
 def test_inline_asm_shared_amd_compilation(elementwise):
 
@@ -9432,3 +9520,68 @@ def test_bulk_async_store_iisan(offset, take_copy, device):
     else:
         assert result.exc is None
         assert result.driver_stderr_output == ""
+
+
+@gluon.jit
+def tma_cta_coordinate_offset_copy_kernel(in_desc, out_desc, RAW, REVERSE, BAD: ttgl.constexpr,
+                                          USE_OFFSET: ttgl.constexpr = True):
+    CTAS: ttgl.constexpr = ttgl.num_ctas()
+    PAIRS: ttgl.constexpr = CTAS // 2
+    CGA: ttgl.constexpr = ((1, 0), (2, 0), (4, 0)) if CTAS == 8 else ((1, 0), (2, 0))
+    OFFSET_CGA: ttgl.constexpr = ((0, ), (1, ), (2, )) if CTAS == 8 else ((0, ), (1, ))
+    if BAD:
+        offset_layout: ttgl.constexpr = ttgl.BlockedLayout([1], [32], [4], [0],
+                                                           cga_layout=((0, ), ) * (CTAS.bit_length() - 1))
+    else:
+        offset_layout: ttgl.constexpr = ttgl.BlockedLayout([1], [32], [4], [0], cga_layout=OFFSET_CGA)
+    pair = ttgl.arange(0, PAIRS, layout=offset_layout)
+    ROWS: ttgl.constexpr = in_desc.block_shape[0] // CTAS
+    delta = ttgl.where(REVERSE, PAIRS - 1 - 2 * pair, 0) * (2 * ROWS)
+    if not USE_OFFSET:
+        delta = None
+    smem = ttgl.allocate_shared_memory(in_desc.dtype, in_desc.block_shape, in_desc.layout)
+    bar = mbarrier.allocate_mbarrier()
+    mbarrier.init(bar, count=1)
+    mbarrier.expect(bar, smem.nbytes_per_cta)
+    tma.async_load(in_desc, [0, 0], bar, smem, cta_offset=delta)
+    mbarrier.wait(bar, phase=0, deps=[smem])
+    registers: ttgl.constexpr = ttgl.BlockedLayout([1, 4], [4, 8], [4, 1], [1, 0], cga_layout=CGA)
+    values = smem.load(registers)
+    x = ttgl.arange(0, in_desc.block_shape[0], layout=ttgl.SliceLayout(1, registers))
+    y = ttgl.arange(0, in_desc.block_shape[1], layout=ttgl.SliceLayout(0, registers))
+    ttgl.store(RAW + x[:, None] * in_desc.block_shape[1] + y[None, :], values)
+    tma.async_store(out_desc, [0, 0], smem, cta_offset=delta)
+    tma.store_wait(0, deps=[smem])
+    mbarrier.invalidate(bar)
+
+
+@pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell or newer")
+@pytest.mark.parametrize("num_ctas", [4, 8])
+@pytest.mark.parametrize("reverse", [None, False, True])
+@pytest.mark.parametrize("fallback", [False, True])
+def test_tma_cta_coordinate_offset_copy(num_ctas, reverse, fallback):
+    cga = ((1, 0), (2, 0), (4, 0)) if num_ctas == 8 else ((1, 0), (2, 0))
+    shape = (32 * num_ctas, 128)
+    source = torch.arange(math.prod(shape), dtype=torch.float32, device="cuda").reshape(shape).to(torch.float16)
+    output, raw = torch.empty_like(source), torch.empty_like(source)
+    layout = ttgl.NVMMASharedLayout.get_default_for(shape, ttgl.float16, cga_layout=cga)
+    inp = TensorDescriptor.from_tensor(source, list(shape), layout)
+    out = TensorDescriptor.from_tensor(output, list(shape), layout)
+    tma_cta_coordinate_offset_copy_kernel[(1, )](inp, out, raw, bool(reverse), False, USE_OFFSET=reverse is not None,
+                                                 num_ctas=num_ctas, num_warps=4, cluster_fallback=fallback)
+    expected = source.reshape(num_ctas // 2, 64, 128)
+    if reverse:
+        expected = expected.flip(0)
+    torch.testing.assert_close(raw, expected.reshape(shape), atol=0, rtol=0)
+    torch.testing.assert_close(output, source, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell or newer")
+def test_tma_cta_coordinate_offset_rejects_lane_variation(capfd):
+    shape = (256, 128)
+    source = torch.zeros(shape, dtype=torch.float16, device="cuda")
+    layout = ttgl.NVMMASharedLayout.get_default_for(shape, ttgl.float16, cga_layout=((1, 0), (2, 0), (4, 0)))
+    desc = TensorDescriptor.from_tensor(source, list(shape), layout)
+    with pytest.raises((CompilationError, RuntimeError)):
+        tma_cta_coordinate_offset_copy_kernel[(1, )](desc, desc, source, True, True, num_ctas=8, num_warps=4)
+    assert "CTA offset must be uniform within each CTA" in capfd.readouterr().err

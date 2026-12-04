@@ -219,13 +219,18 @@ def _tma_cache_policy(cache_policy, builder):
 
 
 @builtin
-def async_load(tensor_desc, coord, barrier, result, pred=True, multicast=False, cache_policy=None, _semantic=None):
+def async_load(tensor_desc, coord, barrier, result, pred=True, multicast=False, cache_policy=None, cta_offset=None,
+               cta_offset_axis=0, _semantic=None):
     """
     Load data from global memory to shared memory using TMA.
 
     Args:
         tensor_desc: Tensor descriptor (tiled)
-        coord: Coordinates in the source tensor
+        coord: Block-uniform coordinates in the source tensor
+        cta_offset: Optional 1D int32 tensor with one explicit offset per CTA,
+            broadcast to its threads. Multicast peers must have equal offsets.
+        cta_offset_axis: Coordinate axis to which cta_offset is added, before
+            applying the descriptor layout's normal CTA tile offsets.
         barrier: Barrier for synchronization. In a two-CTA kernel, use a
             two-CTA barrier when this TMA load feeds a tcgen05 op; otherwise
             use a barrier allocated with ``two_ctas=False``.
@@ -239,6 +244,7 @@ def async_load(tensor_desc, coord, barrier, result, pred=True, multicast=False, 
     if _semantic.builder.options.enable_iisan:
         _emit_alignment_check(tensor_desc, coord, "async_load", "innermost coordinate", _semantic=_semantic)
 
+    cta_offset = _unwrap_if_constexpr(cta_offset)
     coord = _semantic._convert_to_ir_values(coord, require_i64=False)
     pred = _semantic.to_tensor(pred)
     multicast = _unwrap_if_constexpr(multicast)
@@ -253,6 +259,8 @@ def async_load(tensor_desc, coord, barrier, result, pred=True, multicast=False, 
         multicast,
         None,
         cache_policy,
+        None if cta_offset is None else _semantic.to_tensor(cta_offset).handle,
+        _unwrap_if_constexpr(cta_offset_axis),
     )
 
 
@@ -301,7 +309,7 @@ def async_load_im2col(tensor_desc, coord, offsets, barrier, result, pred=True, m
 
 
 @builtin
-def async_store(tensor_desc, coord, src, cache_policy=None, _semantic=None):
+def async_store(tensor_desc, coord, src, cache_policy=None, cta_offset=None, cta_offset_axis=0, _semantic=None):
     """
     Store data from shared memory to global memory using TMA.
 
@@ -315,9 +323,12 @@ def async_store(tensor_desc, coord, src, cache_policy=None, _semantic=None):
     """
     if _semantic.builder.options.enable_iisan:
         _emit_alignment_check(tensor_desc, coord, "async_store", "innermost coordinate", _semantic=_semantic)
+    cta_offset = _unwrap_if_constexpr(cta_offset)
     coord = _semantic._convert_to_ir_values(coord, require_i64=False)
     cache_policy = _tma_cache_policy(cache_policy, _semantic.builder)
-    _semantic.builder.create_async_tma_copy_local_to_global(tensor_desc.handle, coord, src.handle, cache_policy)
+    _semantic.builder.create_async_tma_copy_local_to_global(
+        tensor_desc.handle, coord, src.handle, cache_policy,
+        None if cta_offset is None else _semantic.to_tensor(cta_offset).handle, _unwrap_if_constexpr(cta_offset_axis))
 
 
 @builtin
